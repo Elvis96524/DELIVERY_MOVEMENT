@@ -948,7 +948,14 @@
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
         <button type="button" class="btn btn-primary btn-sm" id="enableEncryptionBtn">Turn on encryption</button>
         <button type="button" class="btn btn-ghost btn-sm hidden" id="copyEncKeyBtn">Copy key (for backup)</button>
+        <button type="button" class="btn btn-ghost btn-sm hidden" id="shareAccessBtn">Share access code</button>
       </div>
+      <p class="modal-sub hidden" id="encDescAccess" style="margin:10px 0 0;">
+        <strong>When you replace the GitHub token</strong> (⚙ Sync settings → paste the new token), this
+        phone saves it for everyone else, scrambled with the same key. Drivers' phones then pick it up
+        by themselves the next time they open the app — no new link needed. <em>Share access code</em>
+        does the same again for this device's current token, in case it didn't go through.
+      </p>
     </div>
 
     <div id="setupLinkBox" class="hidden" style="border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;margin-top:18px;">
@@ -1564,6 +1571,102 @@
   }
   // ---- MERGE END ----
 
+  // ---------- automatic access-code handover ----------
+  // When the admin replaces the GitHub token, phones still holding the old
+  // (now dead) one would normally show "Access problem" until someone sent
+  // them a new link. To avoid that, the admin's device saves the NEW token
+  // into a small file in the repo (access.json), encrypted with the same
+  // data key the phones already hold (see "at-rest encryption" above) — so
+  // a copy of the repo reveals nothing. A phone whose token stops working
+  // fetches that file WITHOUT needing any token (the repo is public),
+  // decrypts it with its own key, checks the new token really works, swaps
+  // it in, and carries on — nothing to tap, nothing to re-send.
+  // Needs Data encryption to be on (that's what gives phones the key).
+  var HANDOVER_FILE = "access.json";
+  var ghHandoverLastTry = 0;
+  var ghHandoverBusy = null;
+
+  function handoverApiUrl(cfg){
+    return "https://api.github.com/repos/" + encodeURIComponent(cfg.owner) + "/" +
+      encodeURIComponent(cfg.repo) + "/contents/" + HANDOVER_FILE;
+  }
+
+  // Admin side: save this device's current token for the other phones.
+  // Returns true when published, false when not applicable (no key / proxy mode).
+  async function publishTokenHandover(cfg){
+    if(!cfg || cfg.proxy || !cfg.token || !cfg.encKey) return false;
+    var env = await encryptForStorage({ token: cfg.token, at: new Date().toISOString() }, cfg.encKey);
+    var url = handoverApiUrl(cfg);
+    var branch = cfg.branch || "main";
+    var sha;
+    var g = await fetch(url + "?ref=" + encodeURIComponent(branch), { headers: ghHeaders(cfg), cache: "no-store" });
+    if(g.ok){ sha = (await g.json()).sha; }
+    else if(g.status !== 404){ throw ghStatusError("Could not read " + HANDOVER_FILE, g.status); }
+    var resp = await fetch(url, {
+      method: "PUT",
+      headers: Object.assign({ "Content-Type": "application/json" }, ghHeaders(cfg)),
+      body: JSON.stringify({
+        message: "Update access handover",
+        content: b64EncodeUnicode(JSON.stringify(env, null, 2)),
+        branch: branch,
+        sha: sha || undefined
+      })
+    });
+    if(!resp.ok) throw ghStatusError("Could not save " + HANDOVER_FILE, resp.status);
+    return true;
+  }
+
+  // Phone side: called when the current token is rejected. Returns true if
+  // a newer working token was found and adopted (caller should just retry).
+  function tryTokenHandover(force){
+    if(!ghConfig || ghConfig.proxy || !ghConfig.encKey) return Promise.resolve(false);
+    if(ghHandoverBusy) return ghHandoverBusy;
+    if(!force && Date.now() - ghHandoverLastTry < 60000) return Promise.resolve(false);
+    ghHandoverLastTry = Date.now();
+    ghHandoverBusy = (async function(){
+      try{
+        var cfg = ghConfig;
+        var branch = cfg.branch || "main";
+        var parsed = null;
+        // No Authorization header on purpose: the old token is the thing that's broken.
+        try{
+          var r = await fetch(handoverApiUrl(cfg) + "?ref=" + encodeURIComponent(branch),
+            { headers: { "Accept": "application/vnd.github+json" }, cache: "no-store" });
+          if(r.ok){
+            var body = await r.json();
+            parsed = JSON.parse(b64DecodeUnicode(body.content));
+          }
+        }catch(e1){ /* fall through to the CDN copy */ }
+        if(!parsed){
+          // GitHub limits tokenless API calls per network address (an office full of
+          // phones can hit that), so fall back to the plain file address.
+          var r2 = await fetch("https://raw.githubusercontent.com/" + encodeURIComponent(cfg.owner) + "/" +
+            encodeURIComponent(cfg.repo) + "/" + encodeURIComponent(branch) + "/" + HANDOVER_FILE + "?t=" + Date.now(),
+            { cache: "no-store" });
+          if(!r2.ok) return false;
+          parsed = await r2.json();
+        }
+        if(!looksEncrypted(parsed)) return false;
+        var info = await decryptFromStorage(parsed, cfg.encKey);
+        var newToken = info && typeof info.token === "string" ? info.token.trim() : "";
+        if(!newToken || newToken === cfg.token) return false;
+        // Only adopt it if it genuinely opens this repo.
+        await verifyGhAccess({ token: newToken, owner: cfg.owner, repo: cfg.repo, branch: cfg.branch });
+        cfg.token = newToken;
+        saveGhConfig(cfg);
+        ghAuthToastShown = false;
+        ghHandoverLastTry = 0; // a later rotation shouldn't have to wait out the throttle
+        showToast("Access was renewed automatically — carry on as usual.");
+        return true;
+      }catch(e){
+        return false;
+      }finally{
+        ghHandoverBusy = null;
+      }
+    })();
+    return ghHandoverBusy;
+  }
+
   var ghAuthToastShown = false;
   function isAuthProblem(err){ return !!(err && (err.status === 401 || err.status === 403)); }
   function notifyAuthProblem(){
@@ -1631,6 +1734,11 @@
       throw new Error("Too many simultaneous changes");
     }catch(err){
       ghFailCount++;
+      if(isAuthProblem(err) && await tryTokenHandover(false)){
+        ghFailCount = 0;
+        scheduleGhSave(); // retry the upload with the renewed access code
+        return;
+      }
       if(isAuthProblem(err)){
         notifyAuthProblem();
       } else if(isNoKeyProblem(err)){
@@ -1720,6 +1828,10 @@
     }catch(err){
       ghFailCount++;
       var authProblem = isAuthProblem(err);
+      if(authProblem && await tryTokenHandover(!wasActive || !!seedFromLocalIfNew || ghManualRefresh)){
+        // The admin replaced the access code and this phone just picked up the new one.
+        return connectGh(seedFromLocalIfNew);
+      }
       var noKeyProblem = isNoKeyProblem(err);
       if(authProblem) notifyAuthProblem();
       else if(noKeyProblem) notifyNoKeyProblem();
@@ -1743,12 +1855,14 @@
   function objEmpty(o){ return !o || Object.keys(o).length === 0; }
   function arrEmpty(a){ return !Array.isArray(a) || a.length === 0; }
 
-  function ghRefresh(){
+  var ghManualRefresh = false;
+  async function ghRefresh(){
     if(!ghConfig){
       showToast("Connect a GitHub repo in Sync settings to enable Refresh.", true);
-      return Promise.resolve();
+      return;
     }
-    return connectGh(false);
+    ghManualRefresh = true; // someone tapped ⟳ — worth checking for a renewed access code right away
+    try{ return await connectGh(false); }finally{ ghManualRefresh = false; }
   }
 
   // ---------- background auto-sync ----------
@@ -2203,7 +2317,20 @@
     document.getElementById("encDescOn").classList.toggle("hidden", !on);
     document.getElementById("enableEncryptionBtn").classList.toggle("hidden", on);
     document.getElementById("copyEncKeyBtn").classList.toggle("hidden", !on);
+    document.getElementById("shareAccessBtn").classList.toggle("hidden", !on);
+    document.getElementById("encDescAccess").classList.toggle("hidden", !on);
   }
+
+  document.getElementById("shareAccessBtn").addEventListener("click", async function(){
+    var cfg = loadGhConfig();
+    if(!cfg || !cfg.encKey || !cfg.token) return;
+    try{
+      await publishTokenHandover(cfg);
+      showToast("Access code saved for the other phones. They'll pick it up the next time they open the app.");
+    }catch(e){
+      showToast("Couldn't save the access code (" + (e.message || "error") + ").", true);
+    }
+  });
 
   document.getElementById("enableEncryptionBtn").addEventListener("click", async function(){
     var cfg = loadGhConfig();
@@ -2220,6 +2347,7 @@
     ghConfig = cfg;
     setDirty(true);       // force the next save to re-write (and encrypt) the current data
     await performGhSave();
+    try{ await publishTokenHandover(cfg); }catch(e){ /* the Share access code button can retry */ }
     renderEncryptionBox();
     renderSetupLink();
     showToast("Encryption is on. Connected phones will pick up the key automatically.");
@@ -2497,12 +2625,26 @@
       return;
     }
     var prevKey = (ghConfig && ghConfig.encKey) || (loadGhConfig() || {}).encKey;
+    var prevToken = (ghConfig && ghConfig.token) || "";
     ghConfig = { token: token, owner: owner, repo: repo, branch: branch, path: path };
     if(prevKey) ghConfig.encKey = prevKey; // keep this device's encryption key — it's independent of the token
     saveGhConfig(ghConfig);
     closeModal("syncModal");
     await connectGh(true);
     if(ghActive) showToast("Connected to " + owner + "/" + repo + ".");
+    if(ghActive && adminUnlocked && prevToken && prevToken !== token){
+      // The admin just replaced the access code: leave it for the other phones to pick up.
+      if(ghConfig.encKey){
+        try{
+          await publishTokenHandover(ghConfig);
+          showToast("New access code saved. Other phones will pick it up by themselves the next time they open the app.");
+        }catch(pubErr){
+          showToast("Connected, but couldn't leave the new access code for other phones (" + (pubErr.message || "error") + "). Use Admin → Share access code to try again.", true);
+        }
+      } else {
+        showToast("Other phones can't pick up the new code by themselves yet — turn on Data encryption (Admin) first, then use Share access code.", true);
+      }
+    }
   });
 
   document.getElementById("syncDisconnectBtn").addEventListener("click", async function(){
