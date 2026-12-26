@@ -517,6 +517,7 @@
         <input type="checkbox" id="expiringFilter">
         Nearing expiry only (60 days)
       </label>
+      <button class="btn btn-primary" id="exportContainersExcel">Export all to Excel</button>
       <span class="count-pill" id="containerCount"></span>
     </div>
     <div class="table-wrap">
@@ -3189,6 +3190,48 @@
     });
     var cols = [{wch:12},{wch:16},{wch:22},{wch:18},{wch:14},{wch:12},{wch:12},{wch:12},{wch:12},{wch:10},{wch:22}];
     exportToExcel(sheetRows, cols, "Container History", "container-history");
+  });
+
+  // All containers, regardless of the search and status filters on screen
+  document.getElementById("exportContainersExcel").addEventListener("click", function(){
+    var list = Object.keys(db.containers).map(function(k){ return db.containers[k]; })
+      .sort(function(a,b){ return a.serial.localeCompare(b.serial); });
+    if(list.length === 0){ showToast("No containers to export yet.", true); return; }
+
+    function val(v){ return (v === undefined || v === null || (typeof v === "number" && isNaN(v))) ? "" : v; }
+    function day(ts){ return ts ? formatDMY(toLocalISO(ts)) : ""; }
+    function toLocalISO(ts){
+      var d = new Date(ts);
+      if(isNaN(d.getTime())) return "";
+      return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
+    }
+
+    var sheetRows = list.map(function(c){
+      var q = c.lastQuantities || {};
+      return {
+        "Container Serial": c.serial,
+        "Status": STATUS_LABEL[c.status] || c.status || "",
+        "Vessel": c.vessel || "",
+        "Expiry": formatDMY(c.expiry),
+        "Nearing Expiry (60 days)": expiryClass(c.expiry) ? "Yes" : "No",
+        "Length (m)": val(c.length),
+        "Width (m)": val(c.width),
+        "Height (m)": val(c.height),
+        "Tare (kg)": val(c.tare),
+        "Payload (kg)": val(c.payload),
+        "Max Gross (kg)": val(c.maxGross),
+        "Last Backload: Basket Large": val(q.basketLarge),
+        "Last Backload: Basket Small": val(q.basketSmall),
+        "Last Backload: Basket Thai": val(q.basketThai),
+        "Last Backload: RO Bottles": val(q.roBottles),
+        "Last Backload: Others Qty": val(q.others),
+        "Last Backload: Others Note": q.othersNote || "",
+        "Date Added": day(c.createdAt),
+        "Last Updated": day(c.updatedAt)
+      };
+    });
+    var cols = Object.keys(sheetRows[0]).map(function(h){ return {wch: Math.max(14, h.length + 2)}; });
+    exportToExcel(sheetRows, cols, "Containers", "containers");
   });
 
   // ---------- trucks ----------
